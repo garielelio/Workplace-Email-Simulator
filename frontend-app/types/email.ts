@@ -20,6 +20,7 @@ export interface Email {
   persona?: {
     id: string;
     name: string;
+    system_prompt?: string | null;
   };
   // Optional enriched fields (join with profiles table if you have one)
   // sender_name?: string;

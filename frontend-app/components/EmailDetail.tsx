@@ -114,6 +114,12 @@ function ThreadEmailItem({ threadEmail, isLast, currentUserId }: ThreadEmailProp
   );
 }
 
+interface PersonaData {
+  id: string;
+  name: string;
+  system_prompt: string | null;
+}
+
 export default function EmailDetail({ email, currentUserId }: Props) {
   const [threadEmails, setThreadEmails] = useState<Email[]>([]);
   const [loadingThread, setLoadingThread] = useState(false);
@@ -121,8 +127,43 @@ export default function EmailDetail({ email, currentUserId }: Props) {
   const [replyBody, setReplyBody] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [generatingResponse, setGeneratingResponse] = useState(false);
+  const [userLevel, setUserLevel] = useState<number>(0);
 
   const canSend = replyBody.trim().length > 0;
+
+  const fetchUserLevel = async () => {
+    const { data, error } = await supabase
+      .from("profiles")
+      .select("level")
+      .eq("id", currentUserId)
+      .single();
+
+    if (!error && data) {
+      setUserLevel(data.level || 0);
+    }
+
+    console.log("User level:", data?.level);
+    
+    const { data: starterEmail } = await supabase
+      .from("default")
+      .select("*")
+      .eq("level", userLevel)
+      .single();
+
+    console.log("Starter email for level:", starterEmail);
+
+    if (starterEmail) {
+      await supabase.from("emails").insert({
+        profile_id: currentUserId,
+        subject: starterEmail.subject,
+        body: starterEmail.body,
+        sent_by: "persona",
+        persona_id: starterEmail.personaId,
+        thread_id: crypto.randomUUID(),
+      });
+    }
+  };
 
   const fetchThread = async () => {
     if (!email?.thread_id) return;
@@ -130,7 +171,7 @@ export default function EmailDetail({ email, currentUserId }: Props) {
 
     const { data, error } = await supabase
       .from("emails")
-      .select("*, profile:profiles(full_name), persona:personas(name)")
+      .select("*, profile:profiles(full_name), persona:personas(name, system_prompt)")
       .eq("thread_id", email.thread_id)
       .order("created_at", { ascending: true });
 
@@ -148,7 +189,7 @@ export default function EmailDetail({ email, currentUserId }: Props) {
     setReplyOpen(false);
     setReplyBody("");
     setSendError(null);
-  }, [email?.thread_id]);
+  }, [email?.thread_id, currentUserId]);
 
   if (!email) {
     return (
@@ -164,8 +205,59 @@ export default function EmailDetail({ email, currentUserId }: Props) {
 
   const personaId = email.persona_id;
 
+  async function generatePersonaResponse(
+    userEmailBody: string,
+    persona: PersonaData
+  ): Promise<string | null> {
+    if (!persona.system_prompt) {
+      console.warn("No system prompt for persona");
+      return null;
+    }
+
+    try {
+      const threadContext = threadEmails
+        .slice(-5) // Last 5 emails for context
+        .map(
+          (te) =>
+            `${te.sent_by === "profile" ? "User" : persona.name}: ${te.body}`
+        )
+        .join("\n\n");
+
+      const response = await fetch("/api/generate-response", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemPrompt: persona.system_prompt,
+          userEmail: userEmailBody,
+          personaName: persona.name,
+          conversationContext: threadContext,
+        }),
+      });
+
+      console.log("API response:", response);
+
+      if (!response.ok) {
+        const error = await response.json();
+        console.error("Gemini API error:", error);
+
+        return null;
+      }
+
+      const data = await response.json();
+      return data.emailBody || null;
+    } catch (error) {
+      console.error("Failed to generate persona response:", error);
+      return null;
+    }
+  }
+
   async function handleSendReply() {
     if (!email || !canSend || sending) return;
+    if (!personaId) {
+      setSendError("Unable to send reply: persona recipient is missing.");
+      return;
+    }
+
     setSending(true);
     setSendError(null);
 
@@ -180,15 +272,53 @@ export default function EmailDetail({ email, currentUserId }: Props) {
       body: replyBody.trim(),
     });
 
-    setSending(false);
-
     if (error) {
+      setSending(false);
       setSendError("Failed to send. Please try again.");
-    } else {
-      setReplyBody("");
-      setReplyOpen(false);
-      await fetchThread(); // refresh thread after reply
+      return;
     }
+
+    // Generate persona response automatically
+    setGeneratingResponse(true);
+    const personaFromThread = threadEmails.find(
+      (te) => te.persona_id === personaId
+    )?.persona;
+
+    if (personaFromThread) {
+      const generatedResponse = await generatePersonaResponse(
+        replyBody.trim(),
+        {
+          id: personaId,
+          name: personaFromThread.name || "Unknown",
+          system_prompt:
+            (threadEmails.find((te) => te.persona_id === personaId)?.persona as any)
+              ?.system_prompt || null,
+        }
+      );
+
+      if (generatedResponse) {
+        const { error } = await supabase.from("emails").insert({
+          thread_id: email.thread_id,
+          sent_by: "persona",
+          profile_id: currentUserId,
+          persona_id: personaId,
+          subject: email.subject?.startsWith("Re: ")
+            ? email.subject
+            : `Re: ${email.subject}`,
+          body: generatedResponse,
+        });
+
+        if (error) {
+          console.error("Failed to insert persona response:", error);
+        }
+      }
+    }
+
+    setSending(false);
+    setGeneratingResponse(false);
+    setReplyBody("");
+    setReplyOpen(false);
+    await fetchThread(); // refresh thread after reply
   }
 
   const threadCount = threadEmails.length;
@@ -276,9 +406,9 @@ export default function EmailDetail({ email, currentUserId }: Props) {
               <button
                 className="send-btn"
                 onClick={handleSendReply}
-                disabled={!canSend || sending}
+                disabled={!canSend || sending || generatingResponse}
               >
-                {sending ? "Sending…" : "Send"}
+                {sending ? "Sending…" : generatingResponse ? "AI Responding…" : "Send"}
               </button>
               <button
                 className="action-btn"

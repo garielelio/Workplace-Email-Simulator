@@ -55,7 +55,8 @@ export default function LoginPage() {
     setLoading(true);
     setStatus(null);
 
-    const { error } = await supabase.auth.signUp({
+    const { data: signupData,
+    error: signupError, } = await supabase.auth.signUp({
       email: signupEmail,
       password: signupPassword,
       options: {
@@ -66,23 +67,72 @@ export default function LoginPage() {
       },
     });
 
-    if (error) {
-      setStatus({ type: "error", message: error.message });
+    if (signupError) {
+      setStatus({ type: "error", message: signupError.message });
       setLoading(false);
       return;
     }
 
     // Email verification disabled — sign in immediately after signup
-    const { error: loginError } = await supabase.auth.signInWithPassword({
+    const { data: loginData,
+    error: loginError, } = await supabase.auth.signInWithPassword({
       email: signupEmail,
       password: signupPassword,
     });
 
     if (loginError) {
       setStatus({ type: "error", message: loginError.message });
-    } else {
-      window.location.href = "/";
     }
+
+    const user = loginData.user;
+
+    if (!user) {
+      setStatus({
+        type: "error",
+        message: "User not found after signup",
+      });
+
+      setLoading(false);
+      return;
+    }
+
+    const { data: defaultEmails, error: defaultEmailsError } =
+      await supabase
+        .from("default")
+        .select("*");
+
+    console.log("Fetched default emails:", defaultEmails, defaultEmailsError);
+
+    if (defaultEmailsError) {
+      console.error(
+        "Failed to fetch default emails:",
+        defaultEmailsError
+      );
+    }
+
+  if (defaultEmails && defaultEmails.length > 0) {
+    const emailsToInsert = defaultEmails.map((email) => ({
+      profile_id: user.id,
+      subject: email.subject,
+      body: email.body,
+      sent_by: email.name,
+      persona_id: email.personaId || null,
+      thread_id: crypto.randomUUID(),
+    }));
+
+    const { error: insertError } = await supabase
+      .from("emails")
+      .insert(emailsToInsert);
+
+    if (insertError) {
+      console.error(
+        "Failed to create starter inbox:",
+        insertError
+      );
+    }
+  }
+
+    window.location.href = "/";
 
     setLoading(false);
   }
