@@ -1,7 +1,7 @@
 "use client";
 
 import { Email } from "@/types/email";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createClient } from "@supabase/supabase-js";
 
 const supabase = createClient(
@@ -14,14 +14,141 @@ interface Props {
   currentUserId: string;
 }
 
+function getInitials(name: string) {
+  return name
+    .split(" ")
+    .map((w) => w[0])
+    .join("")
+    .toUpperCase()
+    .slice(0, 2);
+}
+
+function formatDate(dateStr: string) {
+  return new Date(dateStr).toLocaleString([], {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatDateLong(dateStr: string) {
+  return new Date(dateStr).toLocaleString([], {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+interface ThreadEmailProps {
+  threadEmail: Email;
+  isLast: boolean;
+  currentUserId: string;
+}
+
+function ThreadEmailItem({ threadEmail, isLast, currentUserId }: ThreadEmailProps) {
+  const [expanded, setExpanded] = useState(isLast);
+
+  const senderName =
+    threadEmail.sent_by === "profile"
+      ? threadEmail.profile?.full_name || "You"
+      : threadEmail.persona?.name || "Unknown";
+
+  const recipientName =
+    threadEmail.sent_by === "profile"
+      ? threadEmail.persona?.name || "Unknown"
+      : threadEmail.profile?.full_name || "You";
+
+  const isByUser = threadEmail.sent_by === "profile";
+  const isBodyHtml = threadEmail.body?.trim().startsWith("<");
+  const preview = threadEmail.body?.replace(/<[^>]*>/g, "").slice(0, 80) + "…";
+
+  return (
+    <div className={`thread-item ${expanded ? "expanded" : "collapsed"} ${isByUser ? "by-user" : "by-persona"}`}>
+      {/* Thread item header — always visible, click to expand/collapse */}
+      <button className="thread-item-header" onClick={() => setExpanded((v) => !v)}>
+        <div className={`thread-avatar ${isByUser ? "avatar-user" : "avatar-persona"}`}>
+          {getInitials(senderName)}
+        </div>
+        <div className="thread-item-meta">
+          <div className="thread-item-top">
+            <span className="thread-sender">{isByUser ? "You" : senderName}</span>
+            <span className="thread-date">{formatDate(threadEmail.created_at)}</span>
+          </div>
+          {!expanded && (
+            <div className="thread-preview">{preview}</div>
+          )}
+          {expanded && (
+            <div className="thread-recipient">To: {recipientName}</div>
+          )}
+        </div>
+        <div className={`thread-chevron ${expanded ? "open" : ""}`}>
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+            <path d="M2 4.5l4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </div>
+      </button>
+
+      {/* Expanded body */}
+      {expanded && (
+        <div className="thread-item-body">
+          <div className="thread-date-full">{formatDateLong(threadEmail.created_at)}</div>
+          <div className="thread-body-content">
+            {isBodyHtml ? (
+              <div className="body-html" dangerouslySetInnerHTML={{ __html: threadEmail.body }} />
+            ) : (
+              <div className="body-text">
+                {threadEmail.body?.split("\n").map((line, i) => (
+                  <p key={i}>{line || <br />}</p>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function EmailDetail({ email, currentUserId }: Props) {
+  const [threadEmails, setThreadEmails] = useState<Email[]>([]);
+  const [loadingThread, setLoadingThread] = useState(false);
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyBody, setReplyBody] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
 
-  // Disable send if blank or only whitespace
   const canSend = replyBody.trim().length > 0;
+
+  const fetchThread = async () => {
+    if (!email?.thread_id) return;
+    setLoadingThread(true);
+
+    const { data, error } = await supabase
+      .from("emails")
+      .select("*, profile:profiles(full_name), persona:personas(name)")
+      .eq("thread_id", email.thread_id)
+      .order("created_at", { ascending: true });
+
+    if (!error && data) {
+      setThreadEmails(data as Email[]);
+    } else {
+      setThreadEmails([]);
+    }
+    setLoadingThread(false);
+  };
+
+  useEffect(() => {
+    if (!email?.thread_id) return;
+    fetchThread();
+    setReplyOpen(false);
+    setReplyBody("");
+    setSendError(null);
+  }, [email?.thread_id]);
 
   if (!email) {
     return (
@@ -35,37 +162,19 @@ export default function EmailDetail({ email, currentUserId }: Props) {
     );
   }
 
-  const displaySender =
-    email.sent_by === "profile"
-      ? email.profile?.full_name || "Unknown User"
-      : email.persona?.name || "Unknown Persona";
-
-  const displayDate = new Date(email.created_at).toLocaleString([], {
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-
-  const isBodyHtml = email.body.trim().startsWith("<");
+  const personaId = email.persona_id;
 
   async function handleSendReply() {
     if (!email || !canSend || sending) return;
     setSending(true);
     setSendError(null);
 
-    // The persona in this thread — if the original was sent BY a persona,
-    // reply goes TO that persona. If sent by a profile, reply goes to their persona.
-    const personaId = email.persona_id;
-
     const { error } = await supabase.from("emails").insert({
-      thread_id: email.thread_id,       // same thread
-      sent_by: "profile",               // user is replying
+      thread_id: email.thread_id,
+      sent_by: "profile",
       profile_id: currentUserId,
-      persona_id: personaId,            // keep the persona linked for context
-      subject: email.subject.startsWith("Re: ")
+      persona_id: personaId,
+      subject: email.subject?.startsWith("Re: ")
         ? email.subject
         : `Re: ${email.subject}`,
       body: replyBody.trim(),
@@ -78,12 +187,15 @@ export default function EmailDetail({ email, currentUserId }: Props) {
     } else {
       setReplyBody("");
       setReplyOpen(false);
+      await fetchThread(); // refresh thread after reply
     }
   }
 
+  const threadCount = threadEmails.length;
+
   return (
     <div className="email-detail-panel">
-      {/* Detail toolbar */}
+      {/* Toolbar */}
       <div className="detail-toolbar">
         <div className="detail-actions-left">
           <button className="action-btn" onClick={() => setReplyOpen(true)}>
@@ -92,55 +204,50 @@ export default function EmailDetail({ email, currentUserId }: Props) {
             </svg>
             Reply
           </button>
-          <button className="action-btn" title="Forward">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-              <path d="M10 4l4 4-4 4M14 8H6a4 4 0 000 8h2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            Forward
-          </button>
         </div>
         <div className="detail-actions-right">
-          <button className="icon-btn" title="Star">⭐</button>
-          <button className="icon-btn" title="Archive">📁</button>
           <button className="icon-btn danger" title="Delete">🗑️</button>
         </div>
       </div>
 
-      {/* Email content */}
+      {/* Thread content */}
       <div className="detail-content">
-        <div className="detail-subject">{email.subject}</div>
-
-        <div className="detail-meta">
-          <div className="detail-avatar">
-            {displaySender.slice(0, 2).toUpperCase()}
-          </div>
-          <div className="detail-sender-info">
-            <div className="detail-sender-name">{displaySender}</div>
-            <div className="detail-sender-sub">
-              <span>
-                To:{" "}
-                {email.sent_by === "profile"
-                  ? email.persona?.name
-                  : email.profile?.full_name}
-              </span>
-              <span className="meta-dot">·</span>
-              <span>{displayDate}</span>
-            </div>
-          </div>
+        {/* Subject + message count */}
+        <div className="thread-subject-row">
+          <div className="detail-subject">{email.subject}</div>
+          {threadCount > 1 && (
+            <span className="thread-count-badge">{threadCount} messages</span>
+          )}
         </div>
 
-        <div className="detail-divider" />
-
-        {/* Email body */}
-        <div className="detail-body">
-          {isBodyHtml ? (
-            <div className="body-html" dangerouslySetInnerHTML={{ __html: email.body }} />
-          ) : (
-            <div className="body-text">
-              {email.body.split("\n").map((line, i) => (
-                <p key={i}>{line || <br />}</p>
+        {/* Thread emails */}
+        <div className="thread-list">
+          {loadingThread ? (
+            <div className="thread-loading">
+              {[...Array(2)].map((_, i) => (
+                <div key={i} className="thread-skeleton">
+                  <div className="skeleton-avatar" />
+                  <div className="skeleton-content">
+                    <div className="skeleton-line short" />
+                    <div className="skeleton-line medium" />
+                  </div>
+                </div>
               ))}
             </div>
+          ) : (
+            threadEmails.map((te, i) => (
+              <div key={te.id} className="thread-item-wrapper">
+                <ThreadEmailItem
+                  threadEmail={te}
+                  isLast={i === threadEmails.length - 1}
+                  currentUserId={currentUserId}
+                />
+                {/* Connector line between messages */}
+                {i < threadEmails.length - 1 && (
+                  <div className="thread-connector" />
+                )}
+              </div>
+            ))
           )}
         </div>
 
@@ -148,7 +255,7 @@ export default function EmailDetail({ email, currentUserId }: Props) {
         {replyOpen ? (
           <div className="reply-composer">
             <div className="composer-header">
-              <span>Reply to {displaySender}</span>
+              <span>Reply to {email.sent_by === "profile" ? email.persona?.name : email.profile?.full_name || "Unknown"}</span>
               <button
                 className="icon-btn"
                 onClick={() => { setReplyOpen(false); setReplyBody(""); setSendError(null); }}
@@ -156,7 +263,6 @@ export default function EmailDetail({ email, currentUserId }: Props) {
                 ×
               </button>
             </div>
-
             <textarea
               className="composer-textarea"
               placeholder="Write your reply…"
@@ -165,11 +271,7 @@ export default function EmailDetail({ email, currentUserId }: Props) {
               rows={6}
               autoFocus
             />
-
-            {sendError && (
-              <div className="composer-error">{sendError}</div>
-            )}
-
+            {sendError && <div className="composer-error">{sendError}</div>}
             <div className="composer-footer">
               <button
                 className="send-btn"
@@ -191,7 +293,7 @@ export default function EmailDetail({ email, currentUserId }: Props) {
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
               <path d="M6 4L2 8l4 4M2 8h8a4 4 0 010 8H8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-            Reply to {displaySender}…
+            Reply…
           </button>
         )}
       </div>
